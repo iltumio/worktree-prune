@@ -4,14 +4,15 @@ mod tui;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use prune::Mode;
 use std::{io::IsTerminal, path::PathBuf};
 
 #[derive(Parser, Debug, Clone)]
 #[command(version, about)]
 pub struct Args {
-    /// TUI-only operation: preserve worktrees and clean their displayed targets.
+    /// Additional operations require a dedicated TUI confirmation.
     #[arg(skip)]
-    clean_only: bool,
+    mode: Mode,
     /// Worktree names or paths (no arguments opens the TUI)
     worktrees: Vec<PathBuf>,
     /// Preview without removing anything (default)
@@ -52,33 +53,34 @@ pub struct Args {
 fn run(args: &Args, interactive: bool) -> Result<()> {
     config::init()?;
     let repo = prune::Workspace::discover(&args.repo)?;
-    let entries = repo.inventory(args.orphans)?;
+    let mut entries = repo.inventory(args.orphans)?;
     if interactive {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             bail!("interactive mode requires a terminal; use --list for text output");
         }
         let mut interactive_args = args.clone();
         interactive_args.yes = true;
-        if let Some(selected) = tui::select(&repo, &entries, &interactive_args)? {
-            // Re-read inventory and checks after the user has reviewed the plan.
+        while let Some(selected) = tui::select(&repo, &entries, &interactive_args)? {
+            let apply = selected.args;
             let fresh = repo.inventory(args.orphans)?;
-            let mut apply = interactive_args;
-            apply.worktrees = selected.paths;
-            apply.clean_only = selected.clean_only;
-            apply.force = selected.force;
-            apply.sudo = selected.sudo;
-            apply.stale = false;
-            apply.orphans = false;
             let plan = repo.plan(&fresh, &apply)?;
-            if apply.clean_only
-                && plan
-                    .items
-                    .iter()
-                    .any(|item| !selected.targets.contains(&item.entry.target))
-            {
-                bail!("target paths changed after confirmation; review a new plan");
+            if plan.errors.is_empty() && plan.items != selected.plan.items {
+                bail!("removal plan changed after confirmation; review a new plan");
             }
             repo.execute(&plan, &apply)?;
+            if selected.plan.errors.is_empty() {
+                break;
+            }
+            interactive_args.mode = match apply.mode {
+                Mode::Clean => Mode::Clean,
+                Mode::Remove | Mode::Unregister => Mode::Remove,
+            };
+            interactive_args.worktrees.clear();
+            for error in selected.plan.errors {
+                eprintln!("Deferred: {}", error.message);
+                interactive_args.worktrees.push(error.path);
+            }
+            entries = repo.inventory(args.orphans)?;
         }
         return Ok(());
     }

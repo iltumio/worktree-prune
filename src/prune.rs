@@ -18,7 +18,7 @@ pub enum Kind {
     Stale,
     Orphan,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub repository: PathBuf,
     pub path: PathBuf,
@@ -26,8 +26,18 @@ pub struct Entry {
     pub target: PathBuf,
     pub kind: Kind,
     pub locked: bool,
+    prunable: bool,
+    pub head: Option<String>,
 }
 impl Entry {
+    pub fn can_unregister(&self) -> bool {
+        self.kind == Kind::Worktree
+            && self.prunable
+            && !self.locked
+            && fs::symlink_metadata(&self.path)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    }
+
     pub fn name(&self) -> String {
         self.path
             .file_name()
@@ -43,21 +53,52 @@ pub struct Repo {
     base: PathBuf,
     key: PathBuf,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Mode {
+    #[default]
+    Remove,
+    Clean,
+    Unregister,
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Item {
     pub entry: Entry,
     pub target: bool,
-    pub clean_only: bool,
+    pub mode: Mode,
 }
+pub struct Blocker {
+    pub path: PathBuf,
+    pub message: String,
+}
+
 pub struct Plan {
     pub items: Vec<Item>,
-    pub errors: Vec<String>,
+    pub errors: Vec<Blocker>,
     pub notes: Vec<String>,
 }
 impl Plan {
+    fn check_unblocked(&self, label: &str) -> Result<()> {
+        ensure!(
+            self.errors.is_empty(),
+            "{label} blocked; nothing removed\n{}",
+            self.errors
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        Ok(())
+    }
+
     pub fn describe(&self) -> String {
         let mut lines = self.notes.clone();
         for item in &self.items {
-            if item.clean_only {
+            if item.mode == Mode::Unregister {
+                lines.push(format!("UNREGISTER {}", item.entry.path.display()));
+                continue;
+            }
+            if item.mode == Mode::Clean {
                 lines.push(format!(
                     "CLEAN cargo target: {}",
                     item.entry.target.display()
@@ -74,7 +115,11 @@ impl Plan {
                 lines.push(format!("  cargo target: {}", item.entry.target.display()));
             }
         }
-        lines.extend(self.errors.iter().map(|e| format!("BLOCKED: {e}")));
+        lines.extend(
+            self.errors
+                .iter()
+                .map(|e| format!("BLOCKED: {}", e.message)),
+        );
         if lines.is_empty() {
             lines.push("Nothing to do.".into());
         }
@@ -189,10 +234,18 @@ impl Repo {
                     kind,
                     branch: None,
                     locked: false,
+                    prunable: false,
+                    head: None,
                 });
             } else if let Some(e) = &mut current {
                 if let Some(branch) = field.strip_prefix(b"branch refs/heads/") {
                     e.branch = Some(String::from_utf8(branch.to_vec())?);
+                }
+                if let Some(head) = field.strip_prefix(b"HEAD ") {
+                    e.head = Some(String::from_utf8(head.to_vec())?);
+                }
+                if field == b"prunable" || field.starts_with(b"prunable ") {
+                    e.prunable = true;
                 }
                 if field.starts_with(b"locked") {
                     e.locked = true;
@@ -287,6 +340,8 @@ impl Repo {
                         branch: None,
                         kind: Kind::Stale,
                         locked: false,
+                        prunable: false,
+                        head: None,
                     });
                 }
             }
@@ -312,6 +367,8 @@ impl Repo {
                     branch: None,
                     kind: Kind::Orphan,
                     locked: false,
+                    prunable: false,
+                    head: None,
                 });
             }
         }
@@ -468,7 +525,8 @@ impl Repo {
         let parts: Vec<_> = selected.par_iter().map(|&i| {
             let mut plan = Plan { items: vec![], errors: vec![], notes: vec![] };
             let e = &entries[i];
-            if args.clean_only {
+            let blocked = |message| Blocker { path: e.path.clone(), message };
+            if args.mode == Mode::Clean {
                 let check = (|| -> Result<()> {
                     self.clean_target_safe(e, entries)?;
                     if e.target.exists() {
@@ -479,12 +537,12 @@ impl Repo {
                 })();
                 if let Err(error) = check {
                     plan.errors
-                        .push(format!("{}: {error:#}", e.target.display()));
+                        .push(blocked(format!("{}: {error:#}", e.target.display())));
                 } else if e.target.is_dir() {
                     plan.items.push(Item {
                         entry: e.clone(),
                         target: true,
-                        clean_only: true,
+                        mode: Mode::Clean,
                     });
                 } else {
                     plan.notes
@@ -507,15 +565,17 @@ impl Repo {
                 ensure!(
                     !entries
                         .iter()
-                        .any(|other| other.path != e.path && other.path.starts_with(&e.path)),
-                    "contains another worktree or target candidate"
+                        .any(|other| other.path != e.path && (other.path.starts_with(&e.path)
+                            || (other.target.starts_with(&e.path) && other.target.try_exists().unwrap_or(true)))),
+                    "contains another worktree or its Cargo target"
                 );
                 match e.kind {
                     Kind::Worktree => {
                         ensure!(
                             e.path.is_dir(),
-                            "missing worktree; use git worktree prune to clear its registration"
+                            "missing worktree; review its registration separately in the TUI"
                         );
+                        ensure!(!e.prunable, "Git marks this registration as prunable but the path exists; inspect it first");
                         let dirty = self.dirty(e).unwrap_or(true);
                         ensure!(
                             !dirty || args.force,
@@ -542,7 +602,7 @@ impl Repo {
                 Ok(())
             })();
             if let Err(err) = check {
-                plan.errors.push(format!("{}: {err:#}", e.path.display()));
+                plan.errors.push(blocked(format!("{}: {err:#}", e.path.display())));
                 return plan;
             }
             let target = !args.keep_target
@@ -551,7 +611,7 @@ impl Repo {
                 && self.target_safe(e, entries);
             if target {
                 if let Err(err) = preflight(&e.target, args.sudo) {
-                    plan.errors.push(format!("{}: {err:#}", e.target.display()));
+                    plan.errors.push(blocked(format!("{}: {err:#}", e.target.display())));
                     return plan;
                 }
             } else if e.kind != Kind::Orphan && e.target.is_dir() {
@@ -568,7 +628,7 @@ impl Repo {
             plan.items.push(Item {
                 entry: e.clone(),
                 target,
-                clean_only: false,
+                mode: Mode::Remove,
             });
             plan
         }).collect();
@@ -580,11 +640,7 @@ impl Repo {
         Ok(plan)
     }
     pub fn execute(&self, plan: &Plan, args: &Args) -> Result<()> {
-        ensure!(
-            plan.errors.is_empty(),
-            "plan blocked; nothing removed\n{}",
-            plan.errors.join("\n")
-        );
+        plan.check_unblocked("plan")?;
         if plan.items.is_empty() {
             return Ok(());
         }
@@ -682,7 +738,7 @@ impl Repo {
     }
 }
 
-fn select_entries(entries: &[Entry], args: &Args) -> Result<(BTreeSet<usize>, Vec<String>)> {
+fn select_entries(entries: &[Entry], args: &Args) -> Result<(BTreeSet<usize>, Vec<Blocker>)> {
     let mut errors = Vec::new();
     let mut selected = BTreeSet::new();
     for arg in &args.worktrees {
@@ -708,7 +764,10 @@ fn select_entries(entries: &[Entry], args: &Args) -> Result<(BTreeSet<usize>, Ve
         if matches.len() == 1 {
             selected.insert(matches[0]);
         } else {
-            errors.push(format!("{}: unknown or ambiguous worktree", arg.display()));
+            errors.push(Blocker {
+                path: arg.clone(),
+                message: format!("{}: unknown or ambiguous worktree", arg.display()),
+            });
         }
     }
     for (i, e) in entries.iter().enumerate() {
@@ -858,6 +917,28 @@ impl Workspace {
         let (selected, errors) = select_entries(entries, args)?;
         plan.errors.extend(errors);
 
+        if args.mode == Mode::Unregister {
+            for i in selected {
+                let entry = &entries[i];
+                if entry.can_unregister() {
+                    plan.items.push(Item {
+                        entry: entry.clone(),
+                        mode: Mode::Unregister,
+                        target: false,
+                    });
+                } else {
+                    plan.errors.push(Blocker {
+                        path: entry.path.clone(),
+                        message: format!(
+                            "{}: not a missing, prunable worktree",
+                            entry.path.display()
+                        ),
+                    });
+                }
+            }
+            return Ok(plan);
+        }
+
         let parts: Vec<_> = self
             .repos
             .par_iter()
@@ -884,25 +965,44 @@ impl Workspace {
         Ok(plan)
     }
     pub fn execute(&self, plan: &Plan, args: &Args) -> Result<()> {
-        ensure!(
-            plan.errors.is_empty(),
-            "plan blocked; nothing removed\n{}",
-            plan.errors.join("\n")
-        );
-        if args.clean_only {
+        plan.check_unblocked("plan")?;
+        if args.mode == Mode::Unregister {
+            // Git can remove a live checkout too. Check each registration and
+            // the missing path again immediately before the path-scoped command.
+            for item in &plan.items {
+                let entry = &item.entry;
+                let repo = self.owner(entry);
+                ensure!(
+                    item.mode == Mode::Unregister
+                        && repo.registered()?.contains(entry)
+                        && entry.can_unregister(),
+                    "registration changed, kept {}",
+                    entry.path.display()
+                );
+                if args.yes {
+                    output(
+                        repo.git()
+                            .args(["worktree", "remove", "--"])
+                            .arg(&entry.path),
+                    )
+                    .with_context(|| {
+                        format!("Git refused to unregister {}", entry.path.display())
+                    })?;
+                    println!("Unregistered {}", entry.path.display());
+                }
+            }
+            return Ok(());
+        }
+        if args.mode == Mode::Clean {
             // Re-read all repositories, including sharing and configured paths, before any removal.
             let fresh = self.inventory(false)?;
             let checked = self.plan(&fresh, args)?;
+            checked.check_unblocked("clean plan")?;
             ensure!(
-                checked.errors.is_empty(),
-                "clean plan blocked; nothing removed\n{}",
-                checked.errors.join("\n")
-            );
-            ensure!(
-                checked
+                checked.items.iter().all(|item| plan
                     .items
                     .iter()
-                    .all(|item| plan.items.iter().any(|old| old.clean_only
+                    .any(|old| old.mode == Mode::Clean
                         && old.entry.path == item.entry.path
                         && old.entry.target == item.entry.target)),
                 "target paths changed after confirmation; review a new plan"
@@ -932,11 +1032,7 @@ impl Workspace {
                     .items
                     .iter()
                     .filter(|i| i.entry.repository == repo.common)
-                    .map(|i| Item {
-                        entry: i.entry.clone(),
-                        target: i.target,
-                        clean_only: i.clean_only,
-                    })
+                    .cloned()
                     .collect(),
                 errors: vec![],
                 notes: vec![],

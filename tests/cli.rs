@@ -129,6 +129,24 @@ fn main_and_locked_are_protected_even_with_force() {
     assert!(wt.exists() && f.main.exists());
 }
 #[test]
+fn cli_force_does_not_unregister_missing_worktrees() {
+    let f = Fixture::new();
+    let missing = f.wt("gone");
+    let ready = f.wt("ready");
+    fs::remove_dir_all(&missing).unwrap();
+    let out = f.run(&["gone", "ready", "--force", "--yes", "--delete-branch"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing worktree"));
+    assert!(ready.exists());
+    git(&f.main, &["show-ref", "--verify", "refs/heads/gone"]);
+    let list = f.run(&["--list"]);
+    assert!(
+        String::from_utf8_lossy(&list.stdout)
+            .lines()
+            .any(|line| line.contains("gone") && line.contains("missing"))
+    );
+}
+#[test]
 fn shared_and_external_targets_are_kept() {
     let f = Fixture::new();
     let a = f.wt("a");
@@ -153,6 +171,31 @@ fn shared_and_external_targets_are_kept() {
     .unwrap();
     success(f.run(&["b", "--yes", "--force"]));
     assert!(outside.exists());
+}
+#[test]
+fn removing_a_checkout_cannot_delete_another_worktrees_target() {
+    let f = Fixture::new();
+    let owner = f.wt("owner");
+    let checkout = f.wt("checkout");
+    let target = checkout.join("cache");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("artifact"), "keep").unwrap();
+    fs::write(f.main.join(".git/info/exclude"), "/cache/\n").unwrap();
+    fs::create_dir(owner.join(".cargo")).unwrap();
+    fs::write(
+        owner.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = '{}'", target.display()),
+    )
+    .unwrap();
+    for flags in [
+        vec!["checkout", "--yes"],
+        vec!["checkout", "--yes", "--force"],
+    ] {
+        let out = f.run(&flags);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("contains another"));
+        assert!(target.join("artifact").exists());
+    }
 }
 #[test]
 fn symlink_escape_target_is_kept() {

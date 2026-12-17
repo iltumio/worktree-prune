@@ -1,6 +1,6 @@
 use crate::{
     Args,
-    prune::{Entry, Kind, Plan, Workspace, bytes, human},
+    prune::{Entry, Kind, Mode, Plan, Workspace, bytes, human},
 };
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -15,28 +15,107 @@ use ratatui::{
     },
 };
 use rayon::prelude::*;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 
 pub struct Selection {
-    pub paths: Vec<PathBuf>,
-    pub targets: Vec<PathBuf>,
-    pub clean_only: bool,
-    pub force: bool,
-    pub sudo: bool,
-}
-
-enum ModalKind {
-    ConfirmPlan,
-    ConfirmForce { needs_force: bool, needs_sudo: bool },
-    HardBlocked,
+    pub plan: Plan,
+    pub args: Args,
 }
 
 struct Modal {
-    clean_only: bool,
-    kind: ModalKind,
+    selection: Selection,
     reasons: Vec<String>,
     plan_lines: Vec<Line<'static>>,
     freed_bytes: u64,
+}
+
+impl Modal {
+    fn blocked(&self) -> bool {
+        let plan = &self.selection.plan;
+        plan.items.is_empty() && !plan.errors.is_empty()
+    }
+}
+
+fn preview(
+    repo: &Workspace,
+    entries: &[Entry],
+    selected: &BTreeSet<usize>,
+    target_sizes: &[u64],
+    args: &Args,
+) -> Result<Modal> {
+    let mut check = args.clone();
+    check.worktrees = selected.iter().map(|&i| entries[i].path.clone()).collect();
+    check.stale = false;
+    check.orphans = false;
+
+    // Offer the least permissive batch first. Never escalate an item that passed
+    // normal checks just because a different worktree needs special handling.
+    check.force = false;
+    check.sudo = false;
+    let mut plan = repo.plan(entries, &check)?;
+    let missing: BTreeSet<_> = selected
+        .iter()
+        .map(|&i| &entries[i])
+        .filter(|e| check.mode == Mode::Remove && e.can_unregister())
+        .map(|e| e.path.clone())
+        .collect();
+    let mut previous = Vec::new();
+    for (force, sudo) in [(true, false), (false, true), (true, true)] {
+        if !plan.items.is_empty() || plan.errors.is_empty() || missing.len() == selected.len() {
+            break;
+        }
+        if check.mode == Mode::Clean && force {
+            continue;
+        }
+        previous.extend(plan.errors);
+        check.force = force;
+        check.sudo = sudo;
+        plan = repo.plan(entries, &check)?;
+    }
+
+    // Never mix registration cleanup with checkout deletion or elevated permissions.
+    if plan.items.is_empty() && !missing.is_empty() {
+        check.mode = Mode::Unregister;
+        check.force = false;
+        check.sudo = false;
+        previous.clear();
+        plan.errors.retain(|error| !missing.contains(&error.path));
+        check.worktrees = missing.into_iter().collect();
+        let mut registrations = repo.plan(entries, &check)?;
+        registrations.errors.extend(plan.errors);
+        plan = registrations;
+    }
+
+    // Recheck only the reviewed actions after confirmation, always against
+    // the full inventory (including deferred worktrees and shared targets).
+    check.worktrees = plan
+        .items
+        .iter()
+        .map(|item| item.entry.path.clone())
+        .collect();
+    let mut reasons = Vec::new();
+    for error in previous {
+        if check.worktrees.contains(&error.path) && !reasons.contains(&error.message) {
+            reasons.push(error.message);
+        }
+    }
+    let removed_targets: BTreeSet<_> = plan
+        .items
+        .iter()
+        .filter(|item| item.target || item.entry.kind == Kind::Orphan)
+        .map(|item| &item.entry.path)
+        .collect();
+    let freed_bytes = selected
+        .iter()
+        .filter(|&&i| removed_targets.contains(&entries[i].path))
+        .map(|&i| target_sizes[i])
+        .sum();
+    Ok(Modal {
+        reasons,
+        plan_lines: format_plan_lines(&plan),
+        selection: Selection { plan, args: check },
+        freed_bytes,
+    })
 }
 
 pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option<Selection>> {
@@ -69,29 +148,27 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
         .collect();
     let mut terminal = ratatui::init();
     let result = (|| -> Result<_> {
-        let mut cursor =
-            TableState::default().with_selected(if entries.is_empty() { None } else { Some(0) });
-        let mut selected = BTreeSet::new();
-        for (i, e) in entries.iter().enumerate() {
-            if e.kind != Kind::Main
-                && !e.locked
-                && ((args.stale && e.kind == Kind::Stale)
-                    || (args.orphans && e.kind == Kind::Orphan)
-                    || args.worktrees.iter().any(|p| {
-                        p == &e.path || p.as_os_str() == e.path.file_name().unwrap_or_default()
-                    }))
-            {
-                selected.insert(i);
-            }
-        }
+        let mut selected: BTreeSet<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| selectable(e, args.mode) && args.worktrees.contains(&e.path))
+            .map(|(i, _)| i)
+            .collect();
+        let mut cursor = TableState::default().with_selected(
+            selected
+                .first()
+                .copied()
+                .or_else(|| (!entries.is_empty()).then_some(0)),
+        );
         let mut modal: Option<Modal> = None;
         let mut scroll = 0u16;
         loop {
-            let selectable_count = entries
+            let selectable_count = entries.iter().filter(|e| selectable(e, args.mode)).count();
+            let selected_bytes: u64 = selected
                 .iter()
-                .filter(|e| selectable(e, args.clean_only))
-                .count();
-            let selected_bytes: u64 = selected.iter().map(|&i| target_sizes[i]).sum();
+                .filter(|&&i| args.mode == Mode::Clean || !entries[i].can_unregister())
+                .map(|&i| target_sizes[i])
+                .sum();
             terminal.draw(|f| {
                 let areas = Layout::vertical([
                     Constraint::Length(4),
@@ -119,7 +196,7 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     &target_sizes,
                     &selected,
                     &mut cursor,
-                    args.clean_only,
+                    args.mode,
                 );
 
                 render_inspector(
@@ -158,36 +235,9 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     }
                     KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
                     KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
-                    KeyCode::Char('y') => match m.kind {
-                        ModalKind::ConfirmPlan => {
-                            return Ok(Some(Selection {
-                                paths: selected.iter().map(|i| entries[*i].path.clone()).collect(),
-                                targets: selected
-                                    .iter()
-                                    .map(|i| entries[*i].target.clone())
-                                    .collect(),
-                                clean_only: m.clean_only,
-                                force: false,
-                                sudo: false,
-                            }));
-                        }
-                        ModalKind::ConfirmForce {
-                            needs_force,
-                            needs_sudo,
-                        } => {
-                            return Ok(Some(Selection {
-                                paths: selected.iter().map(|i| entries[*i].path.clone()).collect(),
-                                targets: selected
-                                    .iter()
-                                    .map(|i| entries[*i].target.clone())
-                                    .collect(),
-                                clean_only: m.clean_only,
-                                force: needs_force,
-                                sudo: needs_sudo,
-                            }));
-                        }
-                        ModalKind::HardBlocked => (),
-                    },
+                    KeyCode::Char('y') if !m.blocked() => {
+                        return Ok(modal.map(|m| m.selection));
+                    }
                     _ => (),
                 }
                 continue;
@@ -201,12 +251,16 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     (cursor.selected().unwrap_or(0) + entries.len() - 1) % entries.len(),
                 )),
                 KeyCode::Char('c') => {
-                    args.clean_only = !args.clean_only;
+                    args.mode = if args.mode == Mode::Clean {
+                        Mode::Remove
+                    } else {
+                        Mode::Clean
+                    };
                     selected.clear();
                 }
                 KeyCode::Char(' ') => {
                     if let Some(i) = cursor.selected()
-                        && selectable(&entries[i], args.clean_only)
+                        && selectable(&entries[i], args.mode)
                         && !selected.remove(&i)
                     {
                         selected.insert(i);
@@ -216,7 +270,7 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     let available: BTreeSet<_> = entries
                         .iter()
                         .enumerate()
-                        .filter(|(_, e)| selectable(e, args.clean_only))
+                        .filter(|(_, e)| selectable(e, args.mode))
                         .map(|(i, _)| i)
                         .collect();
                     selected = if selected == available {
@@ -226,74 +280,7 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     };
                 }
                 KeyCode::Enter if !selected.is_empty() => {
-                    let mut check = args.clone();
-                    check.worktrees = selected.iter().map(|i| entries[*i].path.clone()).collect();
-                    check.stale = false;
-                    check.orphans = false;
-                    check.force = false;
-                    check.sudo = false;
-                    let base_plan = repo.plan(entries, &check)?;
-                    let freed_bytes = selected
-                        .iter()
-                        .filter(|&&i| {
-                            entries[i].kind == Kind::Orphan
-                                || (!args.keep_target && entries[i].target.is_dir())
-                        })
-                        .map(|&i| target_sizes[i])
-                        .sum();
-
-                    if base_plan.errors.is_empty() {
-                        modal = Some(Modal {
-                            clean_only: args.clean_only,
-                            kind: ModalKind::ConfirmPlan,
-                            reasons: Vec::new(),
-                            plan_lines: format_plan_lines(&base_plan),
-                            freed_bytes,
-                        });
-                    } else {
-                        let mut force_args = check.clone();
-                        force_args.force = true;
-                        let force_plan = repo.plan(entries, &force_args)?;
-
-                        let mut sudo_args = check.clone();
-                        sudo_args.sudo = true;
-                        let sudo_plan = repo.plan(entries, &sudo_args)?;
-
-                        let mut both_args = check;
-                        both_args.force = true;
-                        both_args.sudo = true;
-                        let both_plan = repo.plan(entries, &both_args)?;
-
-                        if both_plan.errors.is_empty() {
-                            let needs_sudo = !force_plan.errors.is_empty();
-                            let needs_force =
-                                !args.clean_only && (!sudo_plan.errors.is_empty() || needs_sudo);
-                            let mut reasons = base_plan.errors;
-                            for err in force_plan.errors {
-                                if !reasons.contains(&err) {
-                                    reasons.push(err);
-                                }
-                            }
-                            modal = Some(Modal {
-                                clean_only: args.clean_only,
-                                kind: ModalKind::ConfirmForce {
-                                    needs_force,
-                                    needs_sudo,
-                                },
-                                reasons,
-                                plan_lines: format_plan_lines(&both_plan),
-                                freed_bytes,
-                            });
-                        } else {
-                            modal = Some(Modal {
-                                clean_only: args.clean_only,
-                                kind: ModalKind::HardBlocked,
-                                reasons: both_plan.errors.clone(),
-                                plan_lines: format_plan_lines(&both_plan),
-                                freed_bytes: 0,
-                            });
-                        }
-                    }
+                    modal = Some(preview(repo, entries, &selected, &target_sizes, args)?);
                     scroll = 0;
                 }
                 _ => (),
@@ -304,11 +291,11 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
     result
 }
 
-fn selectable(entry: &Entry, clean_only: bool) -> bool {
-    if clean_only {
-        matches!(entry.kind, Kind::Main | Kind::Worktree)
-    } else {
-        entry.kind != Kind::Main && !entry.locked
+fn selectable(entry: &Entry, mode: Mode) -> bool {
+    match mode {
+        Mode::Clean => matches!(entry.kind, Kind::Main | Kind::Worktree),
+        Mode::Remove => entry.kind != Kind::Main && !entry.locked,
+        Mode::Unregister => entry.can_unregister(),
     }
 }
 
@@ -332,7 +319,7 @@ fn render_header(
 
     let mut badges = vec![
         Span::styled(
-            if args.clean_only {
+            if args.mode == Mode::Clean {
                 " CLEAN TARGETS — keep worktrees "
             } else {
                 " worktree-prune "
@@ -438,10 +425,10 @@ fn render_worktree_table(
     target_sizes: &[u64],
     selected: &BTreeSet<usize>,
     cursor: &mut TableState,
-    clean_only: bool,
+    mode: Mode,
 ) {
     let rows = entries.iter().enumerate().map(|(i, e)| {
-        let protected = !selectable(e, clean_only);
+        let protected = !selectable(e, mode);
         let is_selected = selected.contains(&i);
         let marker = if protected {
             Cell::from(Span::styled("[-]", Style::default().fg(Color::DarkGray)))
@@ -591,7 +578,7 @@ fn render_inspector(
     if let Some(i) = current_idx
         && let Some(e) = entries.get(i)
     {
-        let status_note = if args.clean_only {
+        let status_note = if args.mode == Mode::Clean {
             Span::styled(
                 "Clean Cargo target only; keep worktree and branch",
                 Style::default().fg(Color::Cyan),
@@ -604,6 +591,11 @@ fn render_inspector(
         } else if e.locked {
             Span::styled(
                 "Locked worktree (unlock explicitly to remove)",
+                Style::default().fg(Color::Yellow),
+            )
+        } else if e.can_unregister() {
+            Span::styled(
+                "Missing checkout — review Git registration only",
                 Style::default().fg(Color::Yellow),
             )
         } else if args.keep_target {
@@ -693,10 +685,7 @@ fn render_inspector(
         ])),
         ListItem::new(Line::from(vec![
             Span::styled("Confirm:  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "Single modal confirmation",
-                Style::default().fg(Color::Gray),
-            ),
+            Span::styled("Review before applying", Style::default().fg(Color::Gray)),
         ])),
     ];
     frame.render_widget(List::new(items).block(summary_block), cols[1]);
@@ -751,7 +740,23 @@ fn format_plan_lines(plan: &Plan) -> Vec<Line<'static>> {
         ]));
     }
     for item in &plan.items {
-        if item.clean_only {
+        if item.mode == Mode::Unregister {
+            let entry = &item.entry;
+            lines.push(Line::from(format!("UNREGISTER {}", entry.path.display())));
+            let reference = match &entry.branch {
+                Some(branch) => format!("KEEP branch {branch}"),
+                None => format!(
+                    "Detached HEAD {} — save unreferenced commits first",
+                    entry.head.as_deref().unwrap_or("unknown")
+                ),
+            };
+            lines.push(Line::from(format!(
+                "  {reference}  •  {}",
+                entry.repository.display()
+            )));
+            continue;
+        }
+        if item.mode == Mode::Clean {
             lines.push(Line::from(format!(
                 "CLEAN cargo target: {}",
                 item.entry.target.display()
@@ -786,17 +791,6 @@ fn format_plan_lines(plan: &Plan) -> Vec<Line<'static>> {
                 ),
             ]));
         }
-    }
-    for err in &plan.errors {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "BLOCKED: ",
-                Style::default()
-                    .fg(Color::Rgb(245, 119, 128))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(err.clone()),
-        ]));
     }
     if lines.is_empty() {
         lines.push(Line::from("Nothing to do."));
@@ -835,51 +829,71 @@ fn render_modal(frame: &mut ratatui::Frame, modal: &Modal, selected: usize, scro
     let foreground = Color::Rgb(230, 234, 242);
     let muted = Color::Rgb(154, 165, 184);
 
-    let (accent, mut title, subtitle) = match modal.kind {
-        ModalKind::ConfirmPlan => (
-            Color::Rgb(105, 210, 145),
-            "Removal plan — confirm deletion",
-            format!(
-                "{selected} selected  •  {} target data to free",
-                human(modal.freed_bytes)
-            ),
-        ),
-        ModalKind::ConfirmForce {
-            needs_force: _,
-            needs_sudo: true,
-        } => (
-            Color::Rgb(245, 155, 75),
-            "Blocked — confirm FORCE + SUDO",
-            format!(
-                "{selected} selected  •  {} to free  •  sudo required for locked folders",
-                human(modal.freed_bytes)
-            ),
-        ),
-        ModalKind::ConfirmForce {
-            needs_force: _,
-            needs_sudo: false,
-        } => (
-            Color::Rgb(245, 190, 85),
-            "Blocked — confirm FORCE",
-            format!(
-                "{selected} selected  •  {} to free  •  Nothing has been removed yet",
-                human(modal.freed_bytes)
-            ),
-        ),
-        ModalKind::HardBlocked => (
+    let plan = &modal.selection.plan;
+    let Args {
+        mode, force, sudo, ..
+    } = modal.selection.args;
+    let clean_only = mode == Mode::Clean;
+    let unregister = mode == Mode::Unregister;
+    let blocked = modal.blocked();
+    let partial = !blocked && !plan.errors.is_empty();
+    let (accent, title) = if blocked {
+        (
             Color::Rgb(245, 119, 128),
-            "Blocked — cannot force",
-            format!("{selected} selected  •  Nothing has been removed"),
-        ),
+            if clean_only {
+                "Clean targets — blocked"
+            } else {
+                "Blocked — cannot force"
+            },
+        )
+    } else if unregister {
+        (Color::Rgb(245, 190, 85), "Unregister missing worktrees?")
+    } else if sudo {
+        (
+            Color::Rgb(245, 155, 75),
+            if clean_only {
+                "Clean targets — confirm SUDO"
+            } else if force {
+                "Blocked — confirm FORCE + SUDO"
+            } else {
+                "Removal plan — confirm SUDO"
+            },
+        )
+    } else if force {
+        (Color::Rgb(245, 190, 85), "Blocked — confirm FORCE")
+    } else {
+        (
+            Color::Rgb(105, 210, 145),
+            match (clean_only, partial) {
+                (true, true) => "Clean ready targets only?",
+                (false, true) => "Remove ready worktrees only?",
+                (true, false) => "Clean targets — keep worktrees",
+                (false, false) => "Removal plan — confirm deletion",
+            },
+        )
     };
-
-    if modal.clean_only {
-        title = match modal.kind {
-            ModalKind::ConfirmPlan => "Clean targets — keep worktrees",
-            ModalKind::ConfirmForce { .. } => "Clean targets — confirm SUDO",
-            ModalKind::HardBlocked => "Clean targets — blocked",
-        };
-    }
+    let subtitle = if unregister && !blocked {
+        format!(
+            "{} registration{}  •  {} deferred  •  Branches and Cargo targets kept",
+            plan.items.len(),
+            if plan.items.len() == 1 { "" } else { "s" },
+            plan.errors.len()
+        )
+    } else if partial {
+        format!(
+            "{} ready  •  {} deferred  •  {} to free",
+            plan.items.len(),
+            plan.errors.len(),
+            human(modal.freed_bytes)
+        )
+    } else if blocked {
+        format!("{selected} selected  •  Nothing has been removed")
+    } else {
+        format!(
+            "{selected} selected  •  {} target data to free",
+            human(modal.freed_bytes)
+        )
+    };
     frame.buffer_mut().set_style(
         screen,
         Style::default()
@@ -903,7 +917,9 @@ fn render_modal(frame: &mut ratatui::Frame, modal: &Modal, selected: usize, scro
     frame.render_widget(Clear, area);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .title(if modal.clean_only {
+        .title(if unregister {
+            " Git registrations "
+        } else if clean_only {
             " Clean targets "
         } else {
             " Removal plan "
@@ -924,49 +940,37 @@ fn render_modal(frame: &mut ratatui::Frame, modal: &Modal, selected: usize, scro
     ])
     .split(inner);
 
-    let mut header_spans = vec![Span::styled(
-        format!("!  {title}"),
-        Style::default().fg(accent).add_modifier(Modifier::BOLD),
-    )];
-    if let ModalKind::ConfirmForce {
-        needs_force,
-        needs_sudo,
-    } = modal.kind
-    {
-        if needs_force {
-            header_spans.push(Span::raw("  "));
-            header_spans.push(Span::styled(
-                " FORCE ",
-                Style::default()
-                    .fg(background)
-                    .bg(Color::Rgb(245, 190, 85))
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        if needs_sudo {
-            header_spans.push(Span::raw(" "));
-            header_spans.push(Span::styled(
-                " SUDO ",
-                Style::default()
-                    .fg(background)
-                    .bg(Color::Rgb(245, 119, 128))
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-    }
-
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(header_spans),
+            Line::styled(
+                format!("!  {title}"),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
             Line::from(Span::styled(subtitle, Style::default().fg(muted))),
         ]),
         parts[0],
     );
 
     let mut body_lines: Vec<Line<'static>> = Vec::new();
+    if !plan.errors.is_empty() {
+        body_lines.push(Line::styled(
+            if partial {
+                "Deferred — stay selected for later review:"
+            } else {
+                "Reasons for blocking:"
+            },
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ));
+        for error in &plan.errors {
+            body_lines.push(Line::from(format!("  • {}", error.message)));
+        }
+        body_lines.push(Line::from(""));
+    }
     if !modal.reasons.is_empty() {
         body_lines.push(Line::from(Span::styled(
-            "Reasons for blocking:",
+            "Why confirmation is required:",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         )));
         for r in &modal.reasons {
@@ -1019,36 +1023,46 @@ fn render_modal(frame: &mut ratatui::Frame, modal: &Modal, selected: usize, scro
         );
     }
 
-    let (callout_title, warning) = if modal.clean_only {
+    let (callout_title, warning) = if blocked {
+        (
+            "This selection is protected",
+            "Force and sudo cannot bypass these protections. Resolve the reasons above, then try again.",
+        )
+    } else if unregister {
+        (
+            "Only confirm if the directories are permanently gone.",
+            "Git will discard their indexes and reflogs. Cancel if a checkout was moved or a drive is offline.",
+        )
+    } else if clean_only {
         (
             "Keep worktrees and branches",
-            "Only the listed Cargo build targets will be deleted. Source files, local changes and Git registrations are preserved.",
+            "Only the listed Cargo targets will be deleted. Source files and Git registrations are preserved.",
+        )
+    } else if force && sudo {
+        (
+            "Before you continue (FORCE + SUDO)",
+            "Local changes and untracked files will be lost. Unwritable paths will be removed with sudo.",
+        )
+    } else if force {
+        (
+            "Before you continue (FORCE)",
+            "Local changes and untracked files will be lost. Local-only commits remain only in the local branch.",
+        )
+    } else if sudo {
+        (
+            "Before you continue (SUDO)",
+            "Unwritable or foreign-owned paths will be removed with sudo. A password may be requested.",
+        )
+    } else if partial {
+        (
+            "Permanently remove only the ready items?",
+            "Deferred items will stay selected for later review. No force or sudo.",
         )
     } else {
-        match modal.kind {
-            ModalKind::ConfirmPlan => (
-                "Ready to remove",
-                "Selected worktrees and their unshared Cargo targets will be permanently deleted.",
-            ),
-            ModalKind::ConfirmForce {
-                needs_force: _,
-                needs_sudo: true,
-            } => (
-                "Before you continue (FORCE + SUDO)",
-                "Locked/unwritable or foreign-owned folders will be removed with sudo (password may be requested). Local changes and untracked files will be lost.",
-            ),
-            ModalKind::ConfirmForce {
-                needs_force: _,
-                needs_sudo: false,
-            } => (
-                "Before you continue (FORCE)",
-                "Local changes and untracked files will be lost. Local-only commits remain only in the local branch.",
-            ),
-            ModalKind::HardBlocked => (
-                "This selection is protected",
-                "Force and sudo cannot bypass these protections. Resolve the reasons above, then try again.",
-            ),
-        }
+        (
+            "Ready to remove",
+            "Selected worktrees and their unshared Cargo targets will be permanently deleted.",
+        )
     };
 
     frame.render_widget(
@@ -1070,60 +1084,38 @@ fn render_modal(frame: &mut ratatui::Frame, modal: &Modal, selected: usize, scro
             .bg(Color::Rgb(57, 66, 83))
             .add_modifier(Modifier::BOLD),
     )];
-    match modal.kind {
-        ModalKind::ConfirmPlan => {
-            buttons.push(Span::raw("   "));
-            buttons.push(Span::styled(
-                if modal.clean_only {
-                    "  y  Confirm clean  "
-                } else {
-                    "  y  Confirm removal  "
-                },
-                Style::default()
-                    .fg(background)
-                    .bg(accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        ModalKind::ConfirmForce {
-            needs_force: _,
-            needs_sudo: true,
-        } => {
-            buttons.push(Span::raw("   "));
-            buttons.push(Span::styled(
-                if modal.clean_only {
-                    "  y  Clean with sudo  "
-                } else {
-                    "  y  Confirm force + sudo  "
-                },
-                Style::default()
-                    .fg(background)
-                    .bg(accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        ModalKind::ConfirmForce {
-            needs_force: _,
-            needs_sudo: false,
-        } => {
-            buttons.push(Span::raw("   "));
-            buttons.push(Span::styled(
-                "  y  Confirm force removal  ",
-                Style::default()
-                    .fg(background)
-                    .bg(accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        ModalKind::HardBlocked => (),
+    if !blocked {
+        let action = match (mode, force, sudo, partial) {
+            (Mode::Unregister, ..) => "Unregister only",
+            (Mode::Clean, _, true, _) => "Clean with sudo",
+            (Mode::Remove, true, true, _) => "Confirm force + sudo",
+            (Mode::Remove, false, true, _) => "Remove with sudo",
+            (Mode::Remove, true, false, _) => "Confirm force removal",
+            (Mode::Clean, _, false, true) => "Clean ready only",
+            (Mode::Remove, false, false, true) => "Remove ready only",
+            (Mode::Clean, _, false, false) => "Confirm clean",
+            (Mode::Remove, false, false, false) => "Confirm removal",
+        };
+        buttons.push(Span::raw("   "));
+        buttons.push(Span::styled(
+            format!("  y  {action}  "),
+            Style::default()
+                .fg(background)
+                .bg(accent)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     frame.render_widget(
         Paragraph::new(vec![Line::from(""), Line::from(buttons).right_aligned()]),
         parts[3],
     );
     frame.render_widget(
-        Paragraph::new("↑/↓ Scroll  •  y Confirm  •  n/Esc Back  •  q Quit")
-            .style(Style::default().fg(muted)),
+        Paragraph::new(if blocked {
+            "↑/↓ Scroll  •  n/Esc Back  •  q Quit"
+        } else {
+            "↑/↓ Scroll  •  y Confirm  •  n/Esc Back  •  q Quit"
+        })
+        .style(Style::default().fg(muted)),
         parts[4],
     );
 }
