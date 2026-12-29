@@ -36,12 +36,15 @@ worktree-prune feature                 # anteprima, nessuna cancellazione
 worktree-prune feature --yes           # elimina worktree e target non condiviso
 worktree-prune --list                  # tutte le repository sotto la cartella corrente
 worktree-prune -C ~/dev --list         # cerca ricorsivamente in ~/dev
+worktree-prune -C ~/dev --targets      # ordina i target per dimensione apparente
+worktree-prune --targets --btrfs       # ordina per spazio esclusivo su Btrfs
+worktree-prune --clean-targets feature # anteprima della sola pulizia Cargo
 worktree-prune feature --yes --delete-branch
 worktree-prune --stale --force         # anteprima dei residui non registrati
 worktree-prune --orphans --yes         # elimina target senza proprietario
 ```
 
-Nella TUI usa le frecce o `j`/`k` per spostarti, **Spazio** per selezionare un elemento e `a` per selezionare o deselezionare tutti. Premi **Invio** per vedere il piano. Il checkout principale e i worktree bloccati con `git worktree lock` sono protetti dalla rimozione.
+Nella TUI usa le frecce o `j`/`k` per spostarti, **Spazio** per selezionare un elemento e `a` per selezionare o deselezionare tutti. Con **s** ordini per dimensione apparente del target, dal più grande al più piccolo. Premi di nuovo **s** per ripristinare l’ordine iniziale mantenendo la selezione. Premi **Invio** per vedere il piano. Il checkout principale e i worktree bloccati con `git worktree lock` sono protetti dalla rimozione.
 
 **Se solo alcuni elementi sono pronti**, la TUI mostra quanti puoi elaborare (`ready`), quanti vengono rimandati (`deferred`) e il motivo per ciascuno. La stima dello spazio riguarda solo i target inclusi nel piano.
 
@@ -56,7 +59,20 @@ Conferma solo se le directory sono state eliminate definitivamente. Git scarta a
 
 Per liberare solo lo spazio di build, premi **`c`**: la barra superiore mostra **CLEAN TARGETS — keep worktrees**. Seleziona con **Spazio** (o `a`), premi **Invio** per vedere i percorsi e **`y`** per pulirli. Worktree, branch, modifiche locali e registrazioni Git restano intatti. Funziona anche sul checkout principale, sul worktree corrente e sui worktree bloccati o con commit locali; non serve `--force`. I target condivisi o non sicuri vengono rimandati. I permessi possono richiedere una conferma SUDO. Premi di nuovo `c` per tornare alla rimozione; il cambio modalità azzera la selezione.
 
-La pulizia elimina soltanto il **target mostrato nell’inventario**, senza eseguire `cargo clean`: usa la configurazione locale o il target esterno convenzionale; se quest’ultimo manca e c’è una directory `target/` nel worktree, usa quella. Un `target/` locale con file tracciati da Git viene protetto. Non vengono cercati altri percorsi tramite configurazioni Cargo globali o variabili d’ambiente.
+### Individuare e pulire i target Cargo
+
+`--targets` mostra i percorsi esistenti dal più grande al più piccolo, con branch e percorsi completi dei worktree. Raggruppa i percorsi identici, segnala quelli condivisi e include i residui e gli orfani delle repository trovate. Per gli orfani misura la directory che verrebbe rimossa da `--orphans`. Il report è di sola lettura e salta i controlli sullo stato dei file e dei commit.
+
+Su Btrfs, se il compilatore usa una cache con reflink come `kache`, più directory possono condividere gli stessi dati. Con `--targets --btrfs` il programma esegue `btrfs filesystem du -s --raw` per ogni percorso e ordina per la colonna **EXCLUSIVE**. **TOTAL** include anche i dati condivisi. Lo spazio esclusivo aiuta a scegliere cosa pulire, ma compressione, snapshot e cancellazioni multiple possono cambiare il recupero effettivo. Questa opzione richiede `btrfs-progs` e target su Btrfs. Può essere più lenta della misura standard.
+
+Per pulire uno o più target mantenendo checkout, branch e modifiche locali, passa a `--clean-targets` i **worktree** elencati nel report. Usa il percorso assoluto in caso di nomi uguali.
+
+```sh
+worktree-prune --clean-targets /percorso/worktree   # controlla il piano
+worktree-prune --clean-targets /percorso/worktree --yes
+```
+
+La CLI richiede almeno un worktree registrato e blocca l’intero gruppo se un controllo fallisce. La pulizia usa le stesse protezioni della modalità `c` e rimuove soltanto il **target mostrato nell’inventario**, senza eseguire `cargo clean`. Usa la configurazione locale o il target esterno convenzionale. Se quest’ultimo manca e c’è una directory `target/` nel worktree, usa quella. Un `target/` locale con file tracciati da Git viene protetto. Non vengono cercati altri percorsi tramite configurazioni Cargo globali o variabili d’ambiente.
 
 Tutte le opzioni dello script sono disponibili: `-n/--dry-run`, `-y/--yes`, `-f/--force`, `-s/--sudo`, `-q/--quiet`, `--keep-target`, `--delete-branch`, `--list`, `--stale`, `--orphans`. In aggiunta: `-C/--repo`, `--version`. Il comando senza argomenti apre la TUI; qualsiasi argomento o flag usa la CLI senza TUI. `--tui` non è necessario e non è accettato. Senza terminale, il comando senza argomenti suggerisce `--list`. Tra `--yes` e `--dry-run` prevale l'ultima opzione. `--keep-target` e `--orphans` sono incompatibili.
 
@@ -69,7 +85,8 @@ Tutte le opzioni dello script sono disponibili: `-n/--dry-run`, `-y/--yes`, `-f/
 - Checkout principale, worktree bloccati, directory di lavoro corrente e antenati restano protetti anche con `--force`. Per eliminare il worktree in cui ti trovi, spostati prima nel checkout principale.
 - Nella CLI un errore nei controlli blocca **l'intero piano**. Dopo la conferma nella TUI, il programma ricontrolla le azioni approvate sull’inventario completo e si ferma se il piano cambia. Gli errori durante l'esecuzione interrompono le operazioni successive; le cancellazioni già completate non possono essere annullate.
 - Durante la rimozione dei worktree, i target condivisi, sovrapposti ad altri worktree, fuori dalla base o appartenenti al checkout principale vengono conservati. Se un checkout contiene il target di un altro worktree, la rimozione del checkout è bloccata anche con `--force`. I percorsi sono risolti anche attraverso symlink e `..`. Il target `main` non viene raccolto come orfano.
-- La base è `CARGO_TARGET_BASE_DIR`, oppure `/.cargo-targets/targets`. La chiave resta `<repo>/<nome-worktree>/target`, con `main` per il checkout principale, compatibile con `cargo-target-provision`. `[build].target-dir` viene letto come TOML; `.cargo/config` ha precedenza su `.cargo/config.toml`. Le configurazioni Cargo globali, ereditate o le variabili `CARGO_TARGET_DIR` non vengono usate per scoprire ulteriori target da cancellare.
+- La base è `CARGO_TARGET_BASE_DIR`, oppure `/.cargo-targets/targets`. La chiave convenzionale è `<repo>/<id-git>/target`, con `main` per il checkout principale. Come `cargo-target-provision`, il programma ricava l’ID di ogni worktree registrato da `.git/worktrees`, anche in presenza di nomi uguali o checkout spostati. Per i checkout mancanti protegge anche il vecchio percorso basato sul nome. `[build].target-dir` ha precedenza sulla convenzione e `.cargo/config` su `.cargo/config.toml`.
+- Un lock attivo su `.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock` o `.zyphe-build.lock` rilevato durante i controlli blocca la rimozione anche con `--sudo`. La semplice presenza dei file dopo una build è normale. Evita comunque build concorrenti, perché nuovi lock possono comparire dopo i controlli.
 - Proprietà e permessi vengono controllati prima della rimozione. `--sudo` (o la conferma `SUDO` o `FORCE + SUDO` nella TUI) abilita `sudo rm` solo quando necessario. Non vengono rimossi worktree ancora registrati se Git rifiuta la rimozione. Non viene eseguito un `git worktree prune` globale su registrazioni estranee al piano.
 - `--quiet` mantiene il comportamento per hook: output sintetico e stato 0 anche in caso di errore operativo. Gli errori di sintassi degli argomenti restano errori.
 
@@ -89,7 +106,7 @@ python3 tests/tui.py                    # test in pseudoterminale, dopo cargo bu
 
 I test usano esclusivamente repository temporanei. Coprono dry-run, cancellazione effettiva, branch, blocchi per dati locali, batch, target condivisi/esterni, symlink, residui, orfani, nomi ambigui, percorsi insoliti e ripristino del terminale.
 
-Implementazione: `src/main.rs` gestisce gli argomenti, `src/prune.rs` inventario/piano/rimozione, `src/tui.rs` l'interfaccia. La CLI usa [clap](https://docs.rs/clap/latest/clap/) e la TUI [Ratatui](https://docs.rs/ratatui/latest/ratatui/) con Crossterm.
+`src/main.rs` gestisce gli argomenti, `src/prune.rs` l’inventario, il piano e la rimozione, `src/targets.rs` il report Cargo e `src/tui.rs` l’interfaccia. La CLI usa [clap](https://docs.rs/clap/latest/clap/) e la TUI [Ratatui](https://docs.rs/ratatui/latest/ratatui/) con Crossterm.
 
 ## CI e licenza
 

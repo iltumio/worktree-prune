@@ -1,5 +1,6 @@
 mod config;
 mod prune;
+mod targets;
 mod tui;
 
 use anyhow::{Result, bail};
@@ -10,7 +11,6 @@ use std::{io::IsTerminal, path::PathBuf};
 #[derive(Parser, Debug, Clone)]
 #[command(version, about)]
 pub struct Args {
-    /// Additional operations require a dedicated TUI confirmation.
     #[arg(skip)]
     mode: Mode,
     /// Worktree names or paths (no arguments opens the TUI)
@@ -39,6 +39,15 @@ pub struct Args {
     /// List worktrees and target sizes
     #[arg(long)]
     list: bool,
+    /// Rank Cargo targets by size and show their worktrees (read-only)
+    #[arg(long, conflicts_with_all = ["worktrees", "yes", "list", "stale", "orphans", "clean_targets", "delete_branch", "keep_target", "force", "sudo"])]
+    targets: bool,
+    /// Rank by exclusive extents using btrfs filesystem du
+    #[arg(long, requires = "targets")]
+    btrfs: bool,
+    /// Clean only the named worktrees' Cargo targets, keeping checkouts and branches
+    #[arg(long, requires = "worktrees", conflicts_with_all = ["force", "keep_target", "delete_branch", "stale", "orphans"])]
+    clean_targets: bool,
     /// Select unregistered leftover directories
     #[arg(long)]
     stale: bool,
@@ -53,7 +62,10 @@ pub struct Args {
 fn run(args: &Args, interactive: bool) -> Result<()> {
     config::init()?;
     let repo = prune::Workspace::discover(&args.repo)?;
-    let mut entries = repo.inventory(args.orphans)?;
+    let mut entries = repo.inventory(args.orphans || args.targets)?;
+    if args.targets {
+        return targets::report(&entries, args.btrfs, args.quiet);
+    }
     if interactive {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             bail!("interactive mode requires a terminal; use --list for text output");
@@ -99,7 +111,10 @@ fn run(args: &Args, interactive: bool) -> Result<()> {
 
 fn main() {
     let interactive = std::env::args_os().len() == 1;
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if args.clean_targets {
+        args.mode = Mode::Clean;
+    }
     if let Err(error) = run(&args, interactive)
         && !args.quiet
     {

@@ -131,7 +131,12 @@ def scenario(mode):
             if clean:
                 os.write(master, b'c')
                 wait_for(b'CLEAN TARGETS')
-                os.write(master, b'a\r' if mode in ['clean_multi', 'clean_partial'] else (b' \r' if mode == 'clean_main' else b'j \r'))
+                if mode == 'clean_sorted':
+                    # The feature target sorts ahead of main. Select it, then
+                    # restore Git order before confirming the selection.
+                    os.write(master, b's s\r')
+                else:
+                    os.write(master, b'a\r' if mode in ['clean_multi', 'clean_partial'] else (b' \r' if mode == 'clean_main' else b'j \r'))
                 wait_for(b'Clean targets')
                 if mode in ['clean_shared', 'clean_tracked']:
                     wait_for(b'blocked')
@@ -303,5 +308,5 @@ for mode in ['partial_apply', 'partial_cancel', 'partial_force', 'partial_change
 for mode in ['preview', 'cancel', 'blocked', 'apply', 'force_apply', 'force_cancel', 'force_reset', 'sudo_apply', 'hard_block', 'multi_apply']:
     scenario(mode)
 
-for mode in ['clean_apply', 'clean_cancel', 'clean_main', 'clean_locked', 'clean_shared', 'clean_local', 'clean_tracked', 'clean_local_commit', 'clean_switch', 'clean_multi', 'clean_changed']:
+for mode in ['clean_apply', 'clean_sorted', 'clean_cancel', 'clean_main', 'clean_locked', 'clean_shared', 'clean_local', 'clean_tracked', 'clean_local_commit', 'clean_switch', 'clean_multi', 'clean_changed']:
     scenario(mode)

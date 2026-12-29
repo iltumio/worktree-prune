@@ -2,10 +2,13 @@ use crate::Args;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::{
-    collections::BTreeSet,
-    ffi::OsStr,
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Component, Path, PathBuf},
     process::{Command, Output},
 };
@@ -24,12 +27,23 @@ pub struct Entry {
     pub path: PathBuf,
     pub branch: Option<String>,
     pub target: PathBuf,
+    // A missing checkout may have used the old basename convention.
+    // Protect that path without ever selecting it for deletion by inference.
+    legacy_target: Option<PathBuf>,
     pub kind: Kind,
     pub locked: bool,
     prunable: bool,
     pub head: Option<String>,
 }
 impl Entry {
+    fn claims(&self, path: &Path) -> bool {
+        overlaps(path, &self.target)
+            || self
+                .legacy_target
+                .as_ref()
+                .is_some_and(|p| overlaps(path, p))
+    }
+
     pub fn can_unregister(&self) -> bool {
         self.kind == Kind::Worktree
             && self.prunable
@@ -212,8 +226,36 @@ impl Repo {
         c.arg("-C").arg(&self.common);
         c
     }
+    // cargo-target-provision uses Git's administrative ID, which survives
+    // moves and disambiguates sibling checkouts with identical basenames.
+    // Read the back-pointers so missing worktrees still claim their targets.
+    fn worktree_ids(&self) -> Result<BTreeMap<PathBuf, OsString>> {
+        let mut ids = BTreeMap::new();
+        let admin = self.common.join("worktrees");
+        if !admin.try_exists()? {
+            return Ok(ids);
+        }
+        for dir in fs::read_dir(admin)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            let file = dir.path().join("gitdir");
+            let raw = fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
+            let pointer = OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(&raw));
+            let path = dir.path().join(pointer);
+            let wt = absolute(path.parent().context("invalid worktree gitdir")?)?;
+            ensure!(
+                ids.insert(wt.clone(), dir.file_name()).is_none(),
+                "ambiguous Git registrations for {}",
+                wt.display()
+            );
+        }
+        Ok(ids)
+    }
     fn registered(&self) -> Result<Vec<Entry>> {
         let raw = output(self.git().args(["worktree", "list", "--porcelain", "-z"]))?.stdout;
+        let ids = self.worktree_ids()?;
         let mut result = Vec::new();
         let mut current: Option<Entry> = None;
         for field in raw.split(|b| *b == 0) {
@@ -227,9 +269,27 @@ impl Repo {
                 } else {
                     Kind::Worktree
                 };
+                let id = if kind == Kind::Worktree {
+                    Some(
+                        ids.get(&path)
+                            .with_context(|| {
+                                format!("cannot identify Git worktree {}", path.display())
+                            })?
+                            .as_os_str(),
+                    )
+                } else {
+                    None
+                };
+                let legacy_target =
+                    if id != path.file_name() && id.is_some() && !path.try_exists()? {
+                        Some(self.target(&path, None)?)
+                    } else {
+                        None
+                    };
                 current = Some(Entry {
                     repository: self.common.clone(),
-                    target: self.target(&path)?,
+                    target: self.target(&path, id)?,
+                    legacy_target,
                     path,
                     kind,
                     branch: None,
@@ -257,7 +317,7 @@ impl Repo {
         }
         Ok(result)
     }
-    fn target(&self, wt: &Path) -> Result<PathBuf> {
+    fn target(&self, wt: &Path, id: Option<&OsStr>) -> Result<PathBuf> {
         // Cargo gives the extensionless spelling precedence when both exist.
         for cfg in [wt.join(".cargo/config"), wt.join(".cargo/config.toml")] {
             if cfg.exists() {
@@ -276,7 +336,8 @@ impl Repo {
                 .join(if wt == self.main {
                     OsStr::new("main")
                 } else {
-                    wt.file_name().context("worktree has no name")?
+                    id.or_else(|| wt.file_name())
+                        .context("worktree has no name")?
                 })
                 .join("target"),
         )?;
@@ -317,7 +378,7 @@ impl Repo {
                     continue;
                 }
                 let git = path.join(".git");
-                let target = self.target(&path)?;
+                let target = self.target(&path, None)?;
                 let ours = if git.is_file() {
                     fs::read_to_string(&git)?
                         .trim()
@@ -339,6 +400,7 @@ impl Repo {
                         target,
                         branch: None,
                         kind: Kind::Stale,
+                        legacy_target: None,
                         locked: false,
                         prunable: false,
                         head: None,
@@ -356,7 +418,7 @@ impl Repo {
                 if !path.starts_with(&self.key)
                     || entries
                         .iter()
-                        .any(|e| overlaps(&path, &e.target) || overlaps(&path, &e.path))
+                        .any(|e| e.claims(&path) || overlaps(&path, &e.path))
                 {
                     continue;
                 }
@@ -366,6 +428,7 @@ impl Repo {
                     path,
                     branch: None,
                     kind: Kind::Orphan,
+                    legacy_target: None,
                     locked: false,
                     prunable: false,
                     head: None,
@@ -466,7 +529,7 @@ impl Repo {
             && !self.main.starts_with(td)
             && !entries
                 .iter()
-                .any(|e| e.path != entry.path && (overlaps(td, &e.target) || overlaps(td, &e.path)))
+                .any(|e| e.path != entry.path && (e.claims(td) || overlaps(td, &e.path)))
             && (entry.kind == Kind::Orphan || !entry.path.starts_with(td))
     }
     fn clean_target_safe(&self, entry: &Entry, entries: &[Entry]) -> Result<()> {
@@ -489,7 +552,7 @@ impl Repo {
         );
         ensure!(
             !entries.iter().any(|other| other.path != entry.path
-                && (overlaps(td, &other.target)
+                && (other.claims(td)
                     || other.path.starts_with(td)
                     || (!local_target && td.starts_with(&other.path)))),
             "target is shared or overlaps another worktree"
@@ -730,7 +793,7 @@ impl Repo {
         }
         // Do not globally prune unrelated missing or locked registrations.
         println!(
-            "worktree-prune: removed {} item(s), freed {} of target data",
+            "worktree-prune: removed {} item(s), {} apparent target size",
             plan.items.len(),
             human(freed)
         );
@@ -878,9 +941,9 @@ impl Workspace {
         let mut seen = BTreeSet::new();
         entries.retain(|e| {
             (e.kind != Kind::Orphan
-                || !live.iter().any(|other| {
-                    overlaps(&e.path, &other.target) || overlaps(&e.path, &other.path)
-                }))
+                || !live
+                    .iter()
+                    .any(|other| other.claims(&e.path) || overlaps(&e.path, &other.path)))
                 && seen.insert(e.path.clone())
         });
         Ok(entries)
@@ -994,6 +1057,12 @@ impl Workspace {
             return Ok(());
         }
         if args.mode == Mode::Clean {
+            if !args.yes {
+                if !args.quiet {
+                    println!("Dry run: nothing removed. Pass --yes to apply.");
+                }
+                return Ok(());
+            }
             // Re-read all repositories, including sharing and configured paths, before any removal.
             let fresh = self.inventory(false)?;
             let checked = self.plan(&fresh, args)?;
@@ -1007,19 +1076,21 @@ impl Workspace {
                         && old.entry.target == item.entry.target)),
                 "target paths changed after confirmation; review a new plan"
             );
-            if args.yes {
+            if !checked.items.is_empty() {
                 let mut freed = 0;
                 for item in &checked.items {
                     freed += bytes(&item.entry.target);
                     remove(&item.entry.target, args.sudo)?;
-                    println!(
-                        "Cleaned {}; kept worktree {}",
-                        item.entry.target.display(),
-                        item.entry.path.display()
-                    );
+                    if !args.quiet {
+                        println!(
+                            "Cleaned {}; kept worktree {}",
+                            item.entry.target.display(),
+                            item.entry.path.display()
+                        );
+                    }
                 }
                 println!(
-                    "worktree-prune: cleaned {} target(s), freed {}",
+                    "worktree-prune: cleaned {} target(s), {} apparent target size",
                     checked.items.len(),
                     human(freed)
                 );
@@ -1043,7 +1114,8 @@ impl Workspace {
     }
 }
 
-fn preflight(path: &Path, sudo: bool) -> Result<()> {
+fn preflight(path: &Path, sudo: bool) -> Result<Vec<fs::File>> {
+    let mut locks = Vec::new();
     // Conservative ownership check before Git can partially remove a checkout.
     let uid = unsafe { libc::geteuid() };
     let device = fs::symlink_metadata(path)?.dev();
@@ -1071,6 +1143,26 @@ fn preflight(path: &Path, sudo: bool) -> Result<()> {
             }
         };
         let meta = fs::symlink_metadata(entry.path())?;
+        // Cargo leaves these files behind after a build. Only an active
+        // advisory lock blocks removal, including when sudo is requested.
+        if meta.is_file()
+            && matches!(
+                entry.file_name().as_bytes(),
+                b".cargo-lock"
+                    | b".cargo-build-lock"
+                    | b".cargo-artifact-lock"
+                    | b".zyphe-build.lock"
+            )
+        {
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(entry.path())
+                .with_context(|| format!("cannot check build lock {}", entry.path().display()))?;
+            file.try_lock()
+                .with_context(|| format!("cannot acquire build lock {}", entry.path().display()))?;
+            locks.push(file);
+        }
         ensure!(
             meta.dev() == device,
             "nested mount point: {}",
@@ -1092,14 +1184,19 @@ fn preflight(path: &Path, sudo: bool) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(locks)
 }
 fn remove(path: &Path, sudo: bool) -> Result<()> {
     if fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
-    preflight(path, sudo)?;
-    if sudo && preflight(path, false).is_err() {
+    // Keep the lock descriptors alive until the target is gone.
+    let (_locks, elevated) = match preflight(path, false) {
+        Ok(locks) => (locks, false),
+        Err(_) if sudo => (preflight(path, true)?, true),
+        Err(err) => return Err(err),
+    };
+    if elevated {
         let status = Command::new("sudo")
             .args(["rm", "-rf", "--one-file-system", "--"])
             .arg(path)

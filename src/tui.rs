@@ -162,6 +162,10 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
         );
         let mut modal: Option<Modal> = None;
         let mut scroll = 0u16;
+        // Only the cursor uses display positions. Selections and plans always
+        // refer to the original inventory, even after sorting.
+        let mut order: Vec<_> = (0..entries.len()).collect();
+        let mut by_size = false;
         loop {
             let selectable_count = entries.iter().filter(|e| selectable(e, args.mode)).count();
             let selected_bytes: u64 = selected
@@ -192,6 +196,8 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     f,
                     areas[1],
                     entries,
+                    &order,
+                    by_size,
                     &cells,
                     &target_sizes,
                     &selected,
@@ -206,7 +212,7 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     &target_sizes,
                     &selected,
                     selected_bytes,
-                    cursor.selected(),
+                    cursor.selected().map(|row| order[row]),
                     args,
                 );
 
@@ -258,8 +264,17 @@ pub fn select(repo: &Workspace, entries: &[Entry], args: &Args) -> Result<Option
                     };
                     selected.clear();
                 }
+                KeyCode::Char('s') if !order.is_empty() => {
+                    by_size = !by_size;
+                    if by_size {
+                        order.sort_by_key(|&i| std::cmp::Reverse(target_sizes[i]));
+                    } else {
+                        order.sort_unstable();
+                    }
+                    cursor.select(Some(0));
+                }
                 KeyCode::Char(' ') => {
-                    if let Some(i) = cursor.selected()
+                    if let Some(i) = cursor.selected().map(|row| order[row])
                         && selectable(&entries[i], args.mode)
                         && !selected.remove(&i)
                     {
@@ -355,7 +370,7 @@ fn render_header(
         Span::styled("  │  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             format!(
-                "Reclaim: {} / {}",
+                "Apparent: {} / {}",
                 human(selected_bytes),
                 human(total_bytes)
             ),
@@ -421,13 +436,16 @@ fn render_worktree_table(
     frame: &mut ratatui::Frame,
     area: Rect,
     entries: &[Entry],
+    order: &[usize],
+    by_size: bool,
     cells: &[[String; 5]],
     target_sizes: &[u64],
     selected: &BTreeSet<usize>,
     cursor: &mut TableState,
     mode: Mode,
 ) {
-    let rows = entries.iter().enumerate().map(|(i, e)| {
+    let rows = order.iter().map(|&i| {
+        let e = &entries[i];
         let protected = !selectable(e, mode);
         let is_selected = selected.contains(&i);
         let marker = if protected {
@@ -498,7 +516,7 @@ fn render_worktree_table(
             Cell::from("BRANCH"),
             Cell::from("STATE"),
             Cell::from("CHANGES"),
-            Cell::from(Line::from("TARGET").right_aligned()),
+            Cell::from(Line::from(if by_size { "TARGET ↓" } else { "TARGET" }).right_aligned()),
         ])
         .style(
             Style::default()
@@ -675,7 +693,7 @@ fn render_inspector(
             ),
         ])),
         ListItem::new(Line::from(vec![
-            Span::styled("To free:  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Apparent: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 human(selected_bytes),
                 Style::default()
@@ -708,6 +726,9 @@ fn render_footer(frame: &mut ratatui::Frame, area: Rect) {
         sep.clone(),
         Span::styled(" a ", key_style),
         Span::styled(" toggle all", desc_style),
+        sep.clone(),
+        Span::styled(" s ", key_style),
+        Span::styled(" sort size", desc_style),
         sep.clone(),
         Span::styled(" c ", key_style),
         Span::styled(" clean/remove mode", desc_style),
@@ -881,7 +902,7 @@ fn render_modal(frame: &mut ratatui::Frame, modal: &Modal, selected: usize, scro
         )
     } else if partial {
         format!(
-            "{} ready  •  {} deferred  •  {} to free",
+            "{} ready  •  {} deferred  •  {} apparent",
             plan.items.len(),
             plan.errors.len(),
             human(modal.freed_bytes)
@@ -890,7 +911,7 @@ fn render_modal(frame: &mut ratatui::Frame, modal: &Modal, selected: usize, scro
         format!("{selected} selected  •  Nothing has been removed")
     } else {
         format!(
-            "{selected} selected  •  {} target data to free",
+            "{selected} selected  •  {} apparent target size",
             human(modal.freed_bytes)
         )
     };

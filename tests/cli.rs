@@ -538,3 +538,169 @@ fn startup_loads_xdg_config_and_rejects_invalid_config_before_removal() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains(".config/worktree-prune/config.toml"));
 }
+
+#[test]
+fn targets_report_groups_shared_paths_and_never_removes_anything() {
+    let f = Fixture::new();
+    let first = f.wt("first");
+    let second = f.wt("second");
+    let small = f.target("main");
+    let large = f.target("first");
+    fs::write(large.join("large"), vec![0; 65536]).unwrap();
+    fs::create_dir(second.join(".cargo")).unwrap();
+    fs::write(
+        second.join(".cargo/config.toml"),
+        format!("[build]\ntarget-dir = '{}'", large.display()),
+    )
+    .unwrap();
+    let out = f.run(&["--targets"]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(report.matches(large.to_str().unwrap()).count(), 1);
+    assert!(report.contains("shared") && report.contains(first.to_str().unwrap()));
+    assert!(
+        report.find(large.to_str().unwrap()).unwrap()
+            < report.find(small.to_str().unwrap()).unwrap()
+    );
+    for args in [
+        &["--targets", "--yes"][..],
+        &["--targets", "first", "--yes"],
+        &["--clean-targets", "--yes"],
+        &["--clean-targets", "first", "--yes"],
+        &["--clean-targets", "first", "--delete-branch", "--yes"],
+    ] {
+        assert!(!f.run(args).status.success(), "{args:?}");
+    }
+    assert!(large.exists() && first.exists() && second.exists());
+}
+
+#[test]
+fn clean_targets_keeps_dirty_worktree_and_uses_git_id_for_duplicate_names() {
+    let f = Fixture::new();
+    let first = f.wt("same");
+    let second = f._temp.path().join("two/same");
+    git(
+        &f.main,
+        &["worktree", "add", "-b", "second", second.to_str().unwrap()],
+    );
+    let a = f.target("same");
+    let b = f.target("same1");
+    fs::write(second.join("notes"), "keep").unwrap();
+    let path = second.to_str().unwrap();
+    success(f.run(&["--orphans", "--yes"]));
+    assert!(a.exists() && b.exists());
+    let preview = f.run(&["--clean-targets", path]);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Dry run"));
+    success(preview);
+    assert!(b.exists());
+    success(f.run(&["--clean-targets", path, "--yes"]));
+    assert!(first.exists() && a.exists() && !b.exists());
+    assert_eq!(fs::read_to_string(second.join("notes")).unwrap(), "keep");
+    git(&second, &["rev-parse", "--show-toplevel"]);
+    let b = f.target("same1");
+    fs::remove_dir_all(&second).unwrap();
+    success(f.run(&["--orphans", "--yes"]));
+    assert!(b.exists(), "preserve a missing worktree's target");
+}
+
+#[test]
+fn build_locks_block_the_batch_even_with_force_or_sudo() {
+    let f = Fixture::new();
+    let wt = f.wt("feature");
+    let target = f.target("feature");
+    let main = f.target("main");
+    for name in [
+        ".zyphe-build.lock",
+        "debug/.cargo-lock",
+        "debug/.cargo-build-lock",
+        "wasm32-unknown-unknown/release/.cargo-artifact-lock",
+    ] {
+        let path = target.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lock = fs::File::create(path).unwrap();
+        lock.lock().unwrap();
+        for args in [
+            &["--clean-targets", "repo", "feature", "--yes", "--sudo"][..],
+            &["feature", "--force", "--yes", "--sudo"],
+        ] {
+            let out = f.run(args);
+            assert!(
+                !out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("build lock"),
+                "{out:?}"
+            );
+            assert!(target.exists() && wt.exists() && main.exists());
+        }
+    }
+    success(f.run(&["--clean-targets", "feature", "--yes"]));
+    assert!(!target.exists() && wt.exists());
+}
+
+#[test]
+fn btrfs_ranks_exclusive_bytes_and_reports_measurement_errors() {
+    let f = Fixture::new();
+    f.wt("feature");
+    let main = f.target("main");
+    let feature = f.target("feature");
+    let bin = f._temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let btrfs = bin.join("btrfs");
+    fs::write(
+        &btrfs,
+        r#"#!/bin/sh
+[ "$1 $2 $3 $4 $5" = "filesystem du -s --raw --" ] || exit 1
+echo 'Total Exclusive Set shared Filename'
+case "$6" in
+  */main/target) echo "8192 0 8192 $6" ;;
+  *) echo "4096 4096 0 $6" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&btrfs, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_worktree-prune"))
+            .current_dir(&f.main)
+            .env("CARGO_TARGET_BASE_DIR", &f.base)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .args(["--targets", "--btrfs"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("EXCLUSIVE") && report.contains("4.0 KiB"));
+    assert!(
+        report.find(feature.to_str().unwrap()).unwrap()
+            < report.find(main.to_str().unwrap()).unwrap()
+    );
+    success(out);
+    fs::write(&btrfs, "#!/bin/sh\necho 'not btrfs' >&2\nexit 1\n").unwrap();
+    let err = run();
+    assert!(!err.status.success() && String::from_utf8_lossy(&err.stderr).contains("not btrfs"));
+    assert!(feature.exists() && main.exists());
+}
+
+#[test]
+fn moved_worktree_keeps_its_original_cargo_target_key() {
+    let f = Fixture::new();
+    let old = f.wt("before");
+    let new = f.main.join(".worktrees/after");
+    git(
+        &f.main,
+        &[
+            "worktree",
+            "move",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+        ],
+    );
+    let td = f.target("before");
+    success(f.run(&["--orphans", "--yes"]));
+    assert!(td.exists());
+    success(f.run(&["--clean-targets", "after", "--yes"]));
+    assert!(!td.exists() && new.exists());
+}
